@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
+using WingetIntune.Graph;
 
 namespace Svrooij.WinTuner.CmdLets.Commands.Graph;
 /// <summary>
@@ -56,12 +57,16 @@ namespace Svrooij.WinTuner.CmdLets.Commands.Graph;
 /// <para type="description">A chain of credentials is tried until one succeeds. Including Environment Variables, Managed Identity, Visual Studio (code) and Azure CLI</para>
 /// <code>az login\r\nConnect-WtWinTuner -UseDefaultCredentials</code>
 /// </example>
+/// <example>
+/// <para type="name">Connect to a national cloud</para>
+/// <para type="description">Use `-Cloud` (or `AZURE_CLOUD`) for tenants outside the global cloud. Interactive login also requires the client ID of an app registered in that cloud.</para>
+/// <code>Connect-WtWinTuner -Username "youruser@contoso.us" -ClientId "your-client-id" -Cloud USGov</code>
+/// </example>
 [Cmdlet(VerbsCommunications.Connect, "WtWinTuner", DefaultParameterSetName = ParamSetInteractive, HelpUri = "https://wintuner.app/docs/wintuner-powershell/Connect-WtWinTuner")]
 [Alias("Connect-WinTuner")]
 public class ConnectWtWinTuner : DependencyCmdlet<Startup>
 {
     private const string DefaultClientId = "d5a8a406-3b1d-4069-91cc-d76acdd812fe";
-    private const string DefaultClientCredentialScope = "https://graph.microsoft.com/.default";
     private const string ParamSetInteractive = "Interactive";
     private const string ParamSetClientCredentials = "ClientCredentials";
     private const string ParamSetClientCertificateCredentials = "ClientCertificateCredentials";
@@ -220,28 +225,28 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
         ParameterSetName = ParamSetClientCredentials,
         ValueFromPipeline = false,
         ValueFromPipelineByPropertyName = false,
-        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default`")]
+        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default` (adjusted to the selected cloud)")]
     [Parameter(
         Mandatory = false,
         Position = 10,
         ParameterSetName = nameof(UseDefaultCredentials),
         ValueFromPipeline = false,
         ValueFromPipelineByPropertyName = false,
-        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default`")]
+        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default` (adjusted to the selected cloud)")]
     [Parameter(
         Mandatory = false,
         Position = 10,
         ParameterSetName = nameof(UseManagedIdentity),
         ValueFromPipeline = false,
         ValueFromPipelineByPropertyName = false,
-        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default`")]
+        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default` (adjusted to the selected cloud)")]
     [Parameter(
         Mandatory = false,
         Position = 10,
         ParameterSetName = ParamSetClientCertificateCredentials,
         ValueFromPipeline = false,
         ValueFromPipelineByPropertyName = false,
-        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default`")]
+        HelpMessage = "Specify the scopes to request, default is `https://graph.microsoft.com/.default` (adjusted to the selected cloud)")]
     [Parameter(
         Mandatory = false,
         Position = 10,
@@ -260,6 +265,14 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
     [Parameter(Mandatory = false, Position = 11, ParameterSetName = ParamSetClientCredentials, HelpMessage = "Immediately try to get a token.")]
     public SwitchParameter Test { get; set; }
 
+    /// <summary>
+    /// Microsoft cloud your tenant lives in
+    /// </summary>
+    [Parameter(
+        Mandatory = false,
+        HelpMessage = "Microsoft cloud to connect to: `Global` (default), `USGov` (GCC High), `USGovDoD` or `China`. Loaded from `AZURE_CLOUD`")]
+    public GraphCloud? Cloud { get; set; }
+
     [ServiceDependency]
     private ILogger<ConnectWtWinTuner>? _logger;
 
@@ -267,8 +280,9 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
     public override async Task ProcessRecordAsync(CancellationToken cancellationToken)
     {
         SessionId ??= Guid.NewGuid().ToString();
-        _logger?.LogInformation("Connecting to Intune using {ParameterSetName}", ParameterSetName);
-        AuthenticationProvider = CreateAuthenticationProvider(cancellationToken);
+        var cloud = GraphCloudEnvironment.For(Cloud ?? GraphCloudEnvironment.ParseCloud(Environment.GetEnvironmentVariable("AZURE_CLOUD")));
+        _logger?.LogInformation("Connecting to Intune ({Cloud} cloud) using {ParameterSetName}", cloud.Cloud, ParameterSetName);
+        AuthenticationProvider = new CloudAuthenticationProvider(CreateAuthenticationProvider(cloud, cancellationToken), cloud);
 
         // Try getting a token at this point helps solve a lot of issues.
         var token = await GetTokenAsync(cancellationToken);
@@ -279,7 +293,7 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
         }
     }
 
-    private IAuthenticationProvider CreateAuthenticationProvider(CancellationToken cancellationToken = default)
+    private IAuthenticationProvider CreateAuthenticationProvider(GraphCloudEnvironment cloud, CancellationToken cancellationToken = default)
     {
         if (!string.IsNullOrEmpty(Token))
         {
@@ -293,8 +307,8 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
             // Maybe make which credentials to use configurable
             Azure.Core.TokenCredential credentials = UseManagedIdentity
                 ? new Azure.Identity.ManagedIdentityCredential(ClientId)
-                : new Azure.Identity.DefaultAzureCredential();
-            return new Microsoft.Graph.Authentication.AzureIdentityAuthenticationProvider(credentials, null, null, isCaeEnabled: false, DefaultClientCredentialScope);
+                : new Azure.Identity.DefaultAzureCredential(ForCloud(new Azure.Identity.DefaultAzureCredentialOptions(), cloud));
+            return new Microsoft.Graph.Authentication.AzureIdentityAuthenticationProvider(credentials, null, null, isCaeEnabled: false, cloud.DefaultScope);
         }
 
         if (ParameterSetName == ParamSetClientCredentials)
@@ -304,14 +318,14 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
             {
                 return new Microsoft.Graph.Authentication.AzureIdentityAuthenticationProvider(
                     new Azure.Identity.ClientSecretCredential(TenantId, ClientId, ClientSecret,
-                        new Azure.Identity.ClientSecretCredentialOptions
+                        ForCloud(new Azure.Identity.ClientSecretCredentialOptions
                         {
                             TokenCachePersistenceOptions = new Azure.Identity.TokenCachePersistenceOptions
                             {
                                 Name = "WinTuner-PowerShell-CC",
                                 UnsafeAllowUnencryptedStorage = true,
                             }
-                        }), isCaeEnabled: false, scopes: DefaultClientCredentialScope);
+                        }, cloud)), isCaeEnabled: false, scopes: cloud.DefaultScope);
             }
             else
             {
@@ -343,15 +357,15 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
 
                 return new Microsoft.Graph.Authentication.AzureIdentityAuthenticationProvider(
                     new Azure.Identity.ClientCertificateCredential(TenantId, ClientId, certificate,
-                        new Azure.Identity.ClientCertificateCredentialOptions
+                        ForCloud(new Azure.Identity.ClientCertificateCredentialOptions
                         {
                             TokenCachePersistenceOptions = new Azure.Identity.TokenCachePersistenceOptions
                             {
                                 Name = "WinTuner-PowerShell-CC",
                                 UnsafeAllowUnencryptedStorage = true,
                             }
-                        }
-                    ), isCaeEnabled: false, scopes: DefaultClientCredentialScope);
+                        }, cloud)
+                    ), isCaeEnabled: false, scopes: cloud.DefaultScope);
 
             }
             else
@@ -363,6 +377,13 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
         }
         if (ParameterSetName == ParamSetInteractive)
         {
+            // The default WinTuner app registration only exists in the global cloud.
+            if (cloud.Cloud != GraphCloud.Global && string.IsNullOrEmpty(ClientId))
+            {
+                throw new ArgumentException($"Interactive login to the {cloud.Cloud} cloud requires an app registered in that cloud, specify -ClientId",
+                    nameof(ClientId));
+            }
+
             if (NoBroker || RuntimeInformation.IsOSPlatform(OSPlatform.Windows) == false)
             {
                 var interactiveOptions = new Azure.Identity.InteractiveBrowserCredentialOptions
@@ -381,7 +402,7 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
                 };
                 interactiveOptions.AdditionallyAllowedTenants.Add("*");
 
-                var credential = new Azure.Identity.InteractiveBrowserCredential(interactiveOptions);
+                var credential = new Azure.Identity.InteractiveBrowserCredential(ForCloud(interactiveOptions, cloud));
 
                 // This is to make sure it will get a token before we start using it.
                 // This will trigger the login screen early in the process.
@@ -396,11 +417,23 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
                 TenantId = TenantId,
                 Username = Username,
                 Scopes = Scopes ?? DefaultScopes,
+                Cloud = cloud.Cloud,
             });
         }
 
         // This should never happen, but just in case.
         throw new NotImplementedException();
+    }
+
+    private static T ForCloud<T>(T options, GraphCloudEnvironment cloud) where T : Azure.Identity.TokenCredentialOptions
+    {
+        // Leave the default for the global cloud, so `AZURE_AUTHORITY_HOST` keeps working.
+        if (cloud.Cloud != GraphCloud.Global)
+        {
+            options.AuthorityHost = cloud.AuthorityHost;
+        }
+
+        return options;
     }
 
     /// <summary>
@@ -416,7 +449,8 @@ public class ConnectWtWinTuner : DependencyCmdlet<Startup>
             throw new InvalidOperationException("AuthenticationProvider is not set, please run Connect-WtWinTuner first.");
         }
         // This is a "hack" to get a token from the authentication provider.
-        var ri = new RequestInformation(Method.GET, "https://graph.microsoft.com/test", new Dictionary<string, object>());
+        var graphEndpoint = (AuthenticationProvider as CloudAuthenticationProvider)?.Environment.GraphEndpoint ?? GraphCloudEnvironment.For(GraphCloud.Global).GraphEndpoint;
+        var ri = new RequestInformation(Method.GET, new Uri(graphEndpoint, "test").ToString(), new Dictionary<string, object>());
         await AuthenticationProvider.AuthenticateRequestAsync(ri, cancellationToken: cancellationToken);
         string? headerValue = ri.Headers.TryGetValue("Authorization", out var values) ? values.FirstOrDefault() : null;
 
