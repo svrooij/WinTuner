@@ -64,7 +64,6 @@ Function Get-ColumnValuesFromWingetOutput {
         }
 
         $headerRow = $Output[$separatorIndex - 1]
-        $lastRow = $Output[$separatorIndex + 1]
 
         # Find the start index of each column by searching for non-space transitions
         $columnStarts = @()
@@ -74,22 +73,35 @@ Function Get-ColumnValuesFromWingetOutput {
             }
         }
 
-        # Add the end of the line as the last column boundary
-        $columnStarts += $lastRow.Length
+        # Multiple entries can be listed for the same package (e.g. old and new MSI registration),
+        # use the row with the highest installed version.
+        $bestColumns = @()
+        for ($r = $separatorIndex + 1; $r -lt $Output.Length; $r++) {
+            $row = $Output[$r]
+            if ([string]::IsNullOrWhiteSpace($row)) { continue }
 
-        # Extract column values from the data row, guarding against short rows
-        $columns = @()
-        for ($i = 0; $i -lt $columnStarts.Count - 1; $i++) {
-            $start = $columnStarts[$i]
-            if ($start -ge $lastRow.Length) {
-                $columns += ""
-            } else {
-                $length = [Math]::Min($columnStarts[$i + 1] - $start, $lastRow.Length - $start)
-                $columns += $lastRow.Substring($start, $length).Trim()
+            # Extract column values from the data row, guarding against short rows
+            $columns = @()
+            for ($i = 0; $i -lt $columnStarts.Count; $i++) {
+                $start = $columnStarts[$i]
+                $end = if ($i + 1 -lt $columnStarts.Count) { $columnStarts[$i + 1] } else { $row.Length }
+                if ($start -ge $row.Length) {
+                    $columns += ""
+                } else {
+                    $length = [Math]::Min($end, $row.Length) - $start
+                    $columns += $row.Substring($start, $length).Trim()
+                }
+            }
+
+            if ($columns.Length -lt 3) { continue }
+            if ($bestColumns.Length -eq 0) {
+                $bestColumns = $columns
+            } elseif ($columns[1] -eq $bestColumns[1] -and (Compare-Versions -VersionExpected $bestColumns[2] -VersionInstalled $columns[2]) -gt 0) {
+                $bestColumns = $columns
             }
         }
 
-        return $columns
+        return $bestColumns
     }
     else {
         Write-Host "Unexpected output format from winget list command"

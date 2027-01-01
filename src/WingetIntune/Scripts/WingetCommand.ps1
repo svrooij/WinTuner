@@ -45,8 +45,7 @@ Function Get-WingetCmd {
 # Command parameter can contain calls to the function, so it must be after the function, the ampersand makes powershell execute the code
 $procOutput = & {command}
 if($procOutput -is [array]) {
-    $lastRow = $procOutput[$wingetOutput.Length -1]
-    if ($lastRow.Contains($success)) {
+    if ($procOutput | Where-Object { "$_".Contains($success) }) {
         Write-Host $message
         Exit 0
     }
