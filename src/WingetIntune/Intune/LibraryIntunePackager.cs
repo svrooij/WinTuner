@@ -19,6 +19,7 @@ internal partial class LibraryIntunePackager : IIntunePackager
     public async Task<string> CreatePackage(string inputFolder, string outputFolder, string installerFilename, PackageInfo? packageInfo = null, bool partialPackage = false, CancellationToken cancellationToken = default)
     {
         LogCreatingPackage(inputFolder);
+        installerFilename = installerFilename.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
         var details = new SvRooij.ContentPrep.Models.ApplicationDetails
         {
             Name = packageInfo?.DisplayName ?? packageInfo?.PackageIdentifier,
