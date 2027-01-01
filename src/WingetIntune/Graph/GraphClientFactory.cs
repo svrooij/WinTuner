@@ -13,6 +13,8 @@ public class GraphClientFactory
 
     public Microsoft.Graph.Beta.GraphServiceClient CreateClient(IAuthenticationProvider authenticationProvider)
     {
-        return new GraphServiceClient(httpClient: httpClient, authenticationProvider: authenticationProvider);
+        // Without a cloud-aware provider the base url is not set, and the SDK defaults to the global cloud.
+        var baseUrl = (authenticationProvider as CloudAuthenticationProvider)?.Environment.GraphBetaUrl;
+        return new GraphServiceClient(httpClient: httpClient, authenticationProvider: authenticationProvider, baseUrl: baseUrl);
     }
 }
